@@ -12,6 +12,8 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
+
+	secretsyncv1alpha1 "sigs.k8s.io/secrets-store-sync-controller/api/secretsync/v1alpha1"
 )
 
 const (
@@ -72,14 +74,22 @@ func WaitForSecret(testCfg *TestConfig, secret *corev1.Secret) {
 	const waitContinuesFmt = "continuing to wait for Secret condition because: %v"
 
 	var lastWaitReason string
-	err := wait.PollUntilContextTimeout(testCfg.Context, pollingInterval, controllerSyncTimeout, true, func(waitCtx context.Context) (bool, error) {
-		s, err := testCfg.Clients.kubeClients.CoreV1().Secrets(secret.Namespace).Get(waitCtx, secret.Name, metav1.GetOptions{})
-		if err != nil {
-			if lastWaitReason != err.Error() {
-				lastWaitReason = err.Error()
+	err := wait.PollUntilContextTimeout(testCfg.Context, pollingInterval, controllerSyncTimeout, true, func(waitCtx context.Context) (stopWaiting bool, err error) {
+		defer func() {
+			if stopWaiting || err == nil {
+				return
+			}
+			if reason := err.Error(); lastWaitReason != reason {
+				lastWaitReason = reason
 				testCfg.T.Logf(waitContinuesFmt, lastWaitReason)
 			}
-			return false, nil
+			// there are no fatal errors in this error loop
+			err = nil
+		}()
+
+		s, err := testCfg.Clients.kubeClients.CoreV1().Secrets(secret.Namespace).Get(waitCtx, secret.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
 		}
 
 		if labelDiff := cmp.Diff(secret.Labels, s.Labels); len(labelDiff) != 0 {
@@ -100,4 +110,27 @@ func WaitForSecret(testCfg *TestConfig, secret *corev1.Secret) {
 	if err != nil {
 		testCfg.T.Fatalf("failed to wait for Secret %s/%s: %v", secret.Namespace, secret.Name, err)
 	}
+}
+
+func WaitForSecretForSecretSync(
+	testCfg *TestConfig,
+	secretSync *secretsyncv1alpha1.SecretSync,
+	expectedSecretData map[string][]byte,
+) {
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      secretSync.Name,
+			Namespace: secretSync.Namespace,
+			Labels:    map[string]string{"secrets-store.sync.x-k8s.io": ""},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "secret-sync.x-k8s.io/v1alpha1",
+				Kind:       "SecretSync",
+				Name:       secretSync.Name,
+				UID:        secretSync.UID,
+			}},
+		},
+		Data: expectedSecretData,
+	}
+
+	WaitForSecret(testCfg, secret)
 }
